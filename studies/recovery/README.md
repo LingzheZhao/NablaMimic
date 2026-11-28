@@ -252,6 +252,14 @@ variables `LAFAN1_G1_DIR`, `MOTION_CACHE_DIR` and `MENAGERIE_DIR` stay the same 
 The tests, `tests/test_recovery_scene.py`, `tests/test_recovery_readings.py` and `tests/test_recovery_outcome.py`, run
 on the CPU on generated libraries, records and logs.
 
+`groups.py` reads clip groups from the readings of saves: the tracking error and completion over the 34 commanded
+clips and over the six command-excluded clips, and trial ends per reference get-up window; it also gives the comparison
+rules of the mixture-of-experts (MoE) actor (RECOVERY.md) and of twice the training length. Its docstring defines each.
+On this study's saves at 3,000 updates it gives a tracking error over the commanded clips of 0.0268 / 0.0272 m
+(control, seed 0 / seed 1) and 0.0362 / 0.0357 m (recovery), all six excluded clips completed, and 0 ends in 92 (hidden
+clips), 19 (fallAndGetUp1_subject4) and 43 / 44 (commanded clips) entered get-up windows of the recovery saves.
+`tests/test_recovery_groups.py` covers it.
+
 ## What the study does not show
 
 - **Small differences.** It cannot carry small differences, or any statement beyond its two seeds.
