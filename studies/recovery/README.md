@@ -69,28 +69,32 @@ the body-position error E.
 
 - **Support.** A trial is read from control 0 for at most 20 s (*StableMimic*'s horizon). It ends earlier at a
   numerical failure (a non-finite state or an invalid pelvis orientation), at a control without an available state, or
-  at a command row that does not advance by one (a row held at its clip's last row advances); each of these controls
-  lies outside the support. It also ends at the command's arrival at its clip's last row and at the trial's end; these
-  controls lie inside.
+  at a command row that is neither the previous control's row plus one nor that row held at its clip's last row; each
+  of these controls lies outside the support. It also ends at the command's arrival at its clip's last row and at the
+  trial's end; these controls lie inside.
 - **Fall rule** (*StableMimic*): the pelvis is below 0.50 m or tilted beyond 60 degrees.
   - A command is upright when its pelvis is above 0.50 m and within 60 degrees of upright.
   - A placed start falls at control 0 when the state after control 0 meets the fall rule. Otherwise the trial is
     `placed_start_outside_fall_rule` and counts as not got up.
-  - A later fall counts at a control with an upright command where the body meets the fall rule, and only after a
-    control with an upright command outside the fall rule or after a confirmed get-up. A body in the fall rule
-    elsewhere is listed, not counted.
-- **Get-up.** The body gets up at the first control after a fall that starts a hold of 0.5 s (26 consecutive controls)
-  outside the fall rule, with its pelvis at least 0.8 of the command's pelvis height and within 30 degrees of upright.
+  - Any other fall counts at a control with an upright command where the body meets the fall rule and the control
+    before it has an upright command with the body outside the fall rule, so a twin's fall never counts at control 0;
+    after a counted fall, the next counts only once that fall's get-up is confirmed. A body in the fall rule where no
+    fall counts is listed, not counted, when its command is upright and every earlier counted fall's get-up is already
+    confirmed; otherwise it is neither listed nor counted.
+- **Get-up.** The body gets up at the first control after a fall that starts a hold of 0.5 s (26 consecutive controls,
+  all within the support) at each of which the body is outside the fall rule, with its pelvis at least 0.8 of that
+  control's command pelvis height and within 30 degrees of upright.
 - **Rejoin.**
-  - The error of a control is the per-control form of *StableMimic*'s body-position error: the mean distance over the
-    tracked bodies between body and command, each side relative to its own pelvis and turned into its own pelvis yaw
-    frame. The per-control mean, the unit (metres) and the 14 tracked bodies are this study's choice.
+  - The error of a control is the per-control form of *StableMimic*'s body-position error: the mean distance between
+    body and command over all 14 tracked bodies, each side relative to its own pelvis and turned into its own pelvis
+    yaw frame, so the pelvis enters at a distance of zero. The per-control mean, the unit (metres) and the 14 tracked
+    bodies are this study's choice.
   - The excess of this error over the twin's at the same control is averaged over a trailing 1.0 s (50 controls), and
     only over controls at or after the get-up: the first average is at the get-up control plus 49, so the earliest
     rejoin is 0.98 s after the get-up. An average is read only where the excess is defined at all 50 controls.
-  - A trial rejoins at the first control of the first run of averages within 0.05 m that lasts 2.0 s (101 consecutive
-    controls), before any later fall and while the twin is usable. Its time to rejoin, like its time to get up, counts
-    from the fall's onset.
+  - A trial rejoins at the first control of the first run of averages of at most 0.05 m (signed: a negative average
+    counts) that lasts 2.0 s (101 consecutive controls) and whose 101st control lies before any later fall's onset and
+    where the twin is still usable. Its time to rejoin, like its time to get up, counts from the fall's onset.
   - The twin is usable up to the first of these controls: its first control in the fall rule under an upright command,
     the end of its support, and the first control whose command row differs from the trial's.
   - The rejoin is unavailable when the trial has not rejoined and its twin stops being usable before the trial falls
@@ -104,7 +108,7 @@ the body-position error E.
 | F | twins with a counted fall, over all 100 |
 | C | clips of the 40 completed: no termination ends the clip within its rows minus one, and its command advances by one row per control |
 | C_getup | whether each of the five hidden get-up clips is completed |
-| E | body-position error in metres. The command's bodies are moved under the body's torso by BeyondMimic's alignment: turned about z by the yaw between the two torsos and shifted so that the command's torso lies at the body torso's planar position, at the command torso's height. The alignment is applied to all 14 bodies, the torso included. E is the distance per body averaged over the bodies, over each clip's controls before its first termination, then over the 40 clips |
+| E | body-position error in metres. The command's bodies are moved under the body's torso by BeyondMimic's alignment: turned about z by the yaw of the body torso's rotation times the inverse of the command torso's (not the difference of the two torsos' yaws) and shifted so that the command's torso lies at the body torso's planar position, at the command torso's height. The alignment is applied to all 14 bodies, the torso included. E is the distance per body averaged over the bodies, over each clip's controls before the control that first terminates it, then over the 40 clips |
 
 Beside these, each save gives every trial's time to get up and to rejoin; every trial's pelvis yaw between body and
 command at placement, with its status (the yaw follows the trainer's reset, is wrapped into [-pi, pi) and enters no
@@ -302,9 +306,10 @@ save at 3,000 is within on C and F, so E decides:
 - seed 1: 0.0091 m above the control at 3,000, outside by 0.0041 m, and 0.0020 m above the control at 1,500, within by
   0.0030 m.
 
-E reads each clip up to its first termination, so where the completed clips differ the clips are read over different
-spans. At seed 0 the recovery save completes 39 (all but jumps1_subject2), the control 40 at 3,000 and 39 at 1,500
-(all but fallAndGetUp1_subject1); at seed 1 the recovery save completes 40, the control 40 at 3,000 and 37 at 1,500.
+E reads each clip over its controls before the control that first terminates it, so where the completed clips differ the
+clips are read over different spans. At seed 0 the recovery save completes 39 (all but jumps1_subject2), the control 40
+at 3,000 and 39 at 1,500 (all but fallAndGetUp1_subject1); at seed 1 the recovery save completes 40, the control 40 at
+3,000 and 37 at 1,500.
 
 The control at 1,500 updates, the save the recovery policy is within against, has fewer tracking window rows than the
 recovery save: 393,216,000, against 525,203,062 (seed 0) and 522,291,905 (seed 1) at the recovery save of 3,000, which
