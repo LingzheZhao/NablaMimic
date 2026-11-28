@@ -28,6 +28,10 @@ STATE_KEYS = COMPACT_KEYS + ("xpos", "xquat", "cvel", "subtree_com")
 # the hidden row is followed, the consecutive controls of target error, the blend controls still to run and the
 # horizontal offset of the command reference after the switch.
 RECOVERY_KEYS = ("hidden_frame", "recovering", "error_controls", "blend_left", "command_offset")
+# With the mixture-of-experts (MoE) actor (torch_train --actor-moe) the states also hold whether the episode's
+# recovery start keeps the tracking mixing target (its pelvis at the reset at least the tracking-target height ratio of
+# the command row's).
+MIXING_TARGET_KEYS = ("keeps_tracking_target",)
 
 
 def quat_mul(a, b):
@@ -124,7 +128,8 @@ class TorchTrackingEnv:
     max_reward = DT * sum(W[key] for key in ("body_pos", "body_ori", "body_lin_vel", "body_ang_vel",
                                             "root_pos", "root_ori"))
 
-    def __init__(self, lib, cfg, device="cuda", step_fn=None, kinematics_fn=None, recovery=None):
+    def __init__(self, lib, cfg, device="cuda", step_fn=None, kinematics_fn=None, recovery=None,
+                 tracking_target_height_ratio=None):
         # These routines construct CPU model constants / NumPy reference features.
         # They do not construct TrackingEnv or an MJX runtime state.
         import mujoco
@@ -154,16 +159,17 @@ class TorchTrackingEnv:
             ref_qpos=lib.qpos, ref_qvel=lib.qvel, ref_body_pos=lib.body_pos, ref_body_quat=lib.body_quat,
             ref_body_lin=lib.body_lin_vel, ref_body_ang=lib.body_ang_vel, ref_last=lib.last,
             goal_feat=TrackingEnv._goal_features(lib, q0))
-        self._init(prepared, device, step_fn, kinematics_fn, recovery)
+        self._init(prepared, device, step_fn, kinematics_fn, recovery, tracking_target_height_ratio)
 
     @classmethod
-    def from_reference(cls, reference, device="cuda", step_fn=None, kinematics_fn=None, recovery=None):
+    def from_reference(cls, reference, device="cuda", step_fn=None, kinematics_fn=None, recovery=None,
+                       tracking_target_height_ratio=None):
         """Bind current prepared reference constants (also useful for fresh synthetic tests)."""
         obj = cls.__new__(cls)
-        obj._init(reference, device, step_fn, kinematics_fn, recovery)
+        obj._init(reference, device, step_fn, kinematics_fn, recovery, tracking_target_height_ratio)
         return obj
 
-    def _init(self, reference, device, step_fn, kinematics_fn, recovery=None):
+    def _init(self, reference, device, step_fn, kinematics_fn, recovery=None, tracking_target_height_ratio=None):
         self.cfg = reference.cfg
         if self.cfg.action_rate_space not in ("setpoint", "raw"):
             raise ValueError("action_rate_space must be setpoint or raw")
@@ -218,6 +224,13 @@ class TorchTrackingEnv:
             self.get_up_last, self.start_frames = rows["get_up_last"], rows["start_frames"]
             self.command_frames, self.recovery_counts = rows["command_frames"], rows["counts"]
             self.compact_keys, self.state_keys = COMPACT_KEYS + RECOVERY_KEYS, STATE_KEYS + RECOVERY_KEYS
+        # The 0.8 rule of the MoE actor's target (torch_train --actor-moe); None without the MoE actor.
+        self.tracking_target_height_ratio = tracking_target_height_ratio
+        if tracking_target_height_ratio is not None:
+            if recovery is None:
+                raise ValueError("the tracking-target height rule needs the recovery setting")
+            self.compact_keys = self.compact_keys + MIXING_TARGET_KEYS
+            self.state_keys = self.state_keys + MIXING_TARGET_KEYS
 
     def tables(self):
         return {name: getattr(self, name) for name in self.TABLES}
@@ -317,6 +330,11 @@ class TorchTrackingEnv:
             count = torch.zeros_like(frame)
             state.update(hidden_frame=body.clone(), recovering=body != frame, error_controls=count,
                          blend_left=count.clone(), command_offset=torch.zeros_like(qpos[:, :2]))
+            if self.tracking_target_height_ratio is not None:
+                # A recovery start whose placed pelvis is at least the ratio of its command row's keeps the tracking
+                # mixing target for its episode.
+                ratio = self.tracking_target_height_ratio
+                state["keeps_tracking_target"] = state["recovering"] & (qn[:, 2] >= ratio*self.ref_qpos[frame, 2])
         return {key: state[key] for key in self.state_keys}
 
     def action_base(self, frame):

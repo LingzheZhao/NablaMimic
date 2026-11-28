@@ -215,11 +215,95 @@ update matched in tracking exposure to a recovery run's update is the first
 whose running total reaches that update's
 `recovery_tracking_window_rows_total`.
 
+## Mixture-of-experts (MoE) actor
+
+`--actor-moe` replaces the actor's decoder by StableMimic's
+mixture of experts (MoE) (Section III, Eq. 3, and the
+implementation details table): a tracking expert and a recovery expert whose
+actions a mixing network (StableMimic's "gate") on the proprioception history
+blends. The option needs the recovery options and is refused with
+`--initial-checkpoint`. Without it the trainer is unchanged: no extra draw,
+state key, output, log column or parameter.
+
+- **Actor.** The motion encoder is shared. The decoder becomes
+  `dec = {tracking, recovery, mixing}`: two experts that each read the single
+  decoder's input (latent, proprioception history, anchor orientation) with
+  every hidden width halved (1024, 512, 256, 128), and the mixing network, an
+  MLP of widths 256 and 128 with ELU, on the proprioception history alone (930
+  entries: ten frames of the 93-entry proprioception, which carries the
+  previous action). The recipe has no running observation normalizer
+  (`--actor-obs-norm` is refused), so the mixing network reads the history as
+  the decoder does. The mixing weights are `[w_t, w_r] = softmax(m / 1.0)` of
+  the mixing network's two outputs `m`, and the action is `w_t a_t + w_r a_r`
+  of the tracking and recovery experts' actions. The MoE actor has 7,798,748
+  trained parameters against the single-decoder actor's 8,903,485 (encoder
+  4,157,216; each expert 1,685,021; mixing network 271,490). It reads no
+  regime flag; the regimes enter the losses alone.
+- **Expert widths.** `--actor-moe-expert-hidden` sets each expert's hidden
+  widths; its default is the halved widths above, and a value other than the
+  default is refused without `--actor-moe`. With the single decoder's widths
+  (`2048 1024 512 256`) each expert has 4,746,269 parameters and the MoE actor
+  13,921,244.
+- **Initialization.** The encoder is the single-decoder actor's at the same
+  seed (`nets.actor_init`); the decoder key is split into three for the
+  experts and the mixing network, each initialized as the single decoder
+  (orthogonal with gain sqrt(2), zero biases, last layer scaled by 0.01), so
+  the mixing weights start near equal and each expert's last layer is scaled
+  as the single decoder's.
+- **Mixing target** of a window row (the target weight of the recovery
+  expert), from the state its control starts from: 1 for a recovery control
+  (the switching control included), 0 for a tracking control, and
+  `(left - 1) / 75` for a blend control with `left` of the 75 blend controls
+  still to run, so that the tracking target equals the reward's blend weight
+  `(75 - left + 1) / 75`. A recovery start whose placed pelvis height is at
+  least 0.8 of its command row's keeps the target 0 for its whole episode; the
+  state key `keeps_tracking_target` records this from the reset on and is
+  carried like the recovery keys (it exists only with the option).
+- **Mixing losses**, added to the action regression on each regression
+  minibatch: 0.1 times the **mixing cross-entropy** of the mixing weights to
+  `(1 - y, y)` for the mixing target `y`, a mean over the rows weighted 4 on
+  blend rows and 1 elsewhere (the implementation details table's "transition
+  4.0"; StableMimic's "transition" is the blend here); 0.01 times the **mixing
+  consistency**, the mean of the squared change of `w_r` from a row to the same
+  environment's next window row, over the rows whose next control continues
+  the episode in the same regime; and 0.01 times the **expert alignment**, the
+  mean over the blend rows of the experts' mean squared action difference in
+  actor output units. Gradients: the mixing cross-entropy and the mixing
+  consistency reach the mixing network alone, the expert alignment the experts
+  and the encoder, the action regression all three. The optimizer, its
+  global-norm clip and the actor average treat the mixing network and the
+  experts as any other actor parameter.
+- **Log columns** (only with the option): `mixing_weight_recovery_expert_tracking`,
+  `mixing_weight_recovery_expert_recovery` and
+  `mixing_weight_recovery_expert_blend` (the mean `w_r` of the acting policy
+  over the window rows of each regime), `mixing_weight_recovery_expert_held`
+  (over the recovery rows of episodes kept on the tracking target) and
+  `moe_held_row_share` (their share of the window's rows); the means over the
+  update's eight minibatches of `moe_action_mse`, `mixing_cross_entropy`,
+  `mixing_consistency`, `expert_alignment` (unweighted) and
+  `moe_regression_objective`; the actor gradient's global norm before the
+  optimizer's clip at 1.0 (`moe_actor_grad_norm`), the mixing network's part
+  of it (`mixing_network_gradient_norm_before_clip`) and the share of
+  minibatches the clip scaled (`moe_clipped_minibatch_share`).
+  `regression_loss` stays the action regression loss.
+- **Readers of the actor.** `ckpt/it_N.pkl`, the full training state and the
+  actor average contain the same trees with the nested decoder.
+  `engine_rollouts` reads `actor_ema` from the checkpoint and runs it through
+  `actor_apply` unchanged; `export_bm_policy` refuses the MoE actor, for which
+  no policy file format exists.
+
+`tests/test_actor_moe.py` covers the unchanged path without the option, the
+parameter counts, the mixing network reading the history alone, the mixing
+targets per regime with the blend and the 0.8 rule, the mixing losses on
+hand-built rows, the gradient routing, a compiled regression update, the log
+columns, the actor average, a checkpoint round trip, rollouts of an MoE actor
+and the exporter's refusal.
+
 ## Differences from StableMimic
 
 | StableMimic | This repository |
 | --- | --- |
-| two experts whose actions a mixing network on proprioception blends, trained with extra mixing losses (Sections III-A, III-C) | one actor network |
+| two experts whose actions a mixing network on proprioception blends, trained with extra mixing losses (Sections III-A, III-C) | one actor network, or with `--actor-moe` the MoE actor above |
 | start frames half uniform, half weighted towards failed phases (Section III-B) | start rows uniform |
 | a success term in the reward, not defined further (Section III-C) | no success term |
 | action-rate, joint-limit, self-collision and power penalties (Section III-C) | the recipe's action-rate and joint-limit penalties |
