@@ -161,6 +161,18 @@ def regime(recovering, blend_left):
     return torch.where(recovering, torch.full_like(tracking, RECOVERY), blend)
 
 
+def mixing_target(recovering, blend_left, hold, blend_controls):
+    """The mixing target of the mixture-of-experts (MoE) actor, the target weight of the recovery expert (float32)
+    towards which its mixing network (StableMimic's "gate") is trained, for controls that start from states with these
+    flags, blend counts and 0.8-rule flags (RECOVERY.md, "Mixture-of-experts (MoE) actor"): 1 for a recovery control,
+    0 for a tracking control, (left - 1) / L for a blend control with ``left`` of the L blend controls still to run
+    (the tracking target is the reward's blend weight (L - left + 1) / L), and 0 for every control of an episode whose
+    recovery start kept the tracking target (``hold``)."""
+    blend = (blend_left.to(torch.float32) - 1.0) / blend_controls
+    target = torch.where(recovering, 1.0, torch.where(blend_left > 0, blend, 0.0))
+    return torch.where(hold, 0.0, target)
+
+
 def heading(quaternion):
     """The yaw angle of WXYZ quaternions [..., 4]."""
     w, x, y, z = quaternion.unbind(-1)

@@ -347,6 +347,9 @@ def select_actor(checkpoint, policy):
 
 def actor_arrays(actor, cfg, nu):
     """{key: array} in torch Linear layout and the architecture record; refuses another actor structure."""
+    if cfg.get("actor_moe") or (isinstance(actor, dict) and isinstance(actor.get("dec"), dict)):
+        raise ValueError("the mixture-of-experts (MoE) actor of a torch_train.py --actor-moe run has no policy file "
+                         "format; nablamimic.engine_rollouts reads its numbered checkpoint directly")
     if not isinstance(actor, dict) or set(actor) != {"enc", "dec", "anchor_dec"}:
         keys = sorted(actor) if isinstance(actor, dict) else type(actor).__name__
         raise ValueError(f"actor fields {keys}: expected enc, dec and anchor_dec (an actor trained with "

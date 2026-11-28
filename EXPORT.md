@@ -68,7 +68,8 @@ holding `DIVERGED` or `HALTED` is refused.
 - `config.json` holds exactly the trainer's parsed arguments (its parser adds
   `--matmul-precision`, `--execution`, `--regression-batch`,
   `--initial-checkpoint`, `--save-wall-minutes`, `--full-state-at-end` and the
-  seven `--recovery-*` options to that of `train.py`), the fields of
+  seven `--recovery-*` options, `--actor-moe` and `--actor-moe-expert-hidden`
+  to that of `train.py`), the fields of
   `train.FIXED` and the fields the trainer
   adds: `training_framework`, `git_commit`, `devices`, `processes`,
   `observed_precision`, `gpu`, `torch_version`, `torch_cuda`, `random_stream`,

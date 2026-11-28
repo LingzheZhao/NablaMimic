@@ -27,6 +27,20 @@ from . import torch_nets as nets
 from .torch_env import TorchTrackingEnv, select_reset
 
 
+def finite_or_null(value):
+    """``value`` with every non-finite float, at any depth of dicts, lists and tuples, replaced by None (JSON null).
+    The log row passes through it: a diagnostic column that the trainer does not check (for example the share of the
+    action cotangent removed by the per-row clip, which is NaN when a row's cotangent norm is infinite) is written as
+    null instead of ending the training. The checked quantities stop the trainer in TorchTrainer.update before."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: finite_or_null(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [finite_or_null(item) for item in value]
+    return value
+
+
 def write_json(path, value):
     temporary = path.with_suffix(path.suffix + '.tmp')
     temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + '\n')
@@ -109,11 +123,17 @@ def make_control_body(env, gamma, max_episode_steps, act_clip, term_penalty, *, 
     def body(actor, critic, cnorm, state, reset, acc, discount, total, reset_age,
              latent, reset_latents, action_noise, proprio_noise, goal_noise, delta, probe):
         history, goal = env.policy_obs(state, goal_noise)
+        mixing_weight = None
         if enc_hoist:
             index = torch.clamp_min(reset_age, 0).to(torch.int64)
             reset_z = reset_latents[index, torch.arange(index.shape[0], device=index.device)]
             z = torch.where((reset_age >= 0)[:, None], reset_z, latent)
-            policy_action = nets.actor_decode(actor, z, history, goal[:, -6:])
+            if nets.is_moe(actor):
+                policy_action, mixing_weight = nets.actor_decode_with_mixing_weight(actor, z, history, goal[:, -6:])
+            else:
+                policy_action = nets.actor_decode(actor, z, history, goal[:, -6:])
+        elif nets.is_moe(actor):
+            policy_action, mixing_weight = nets.mix_experts(*nets.moe_actor_parts(actor, history, goal))
         else:
             policy_action = nets.actor_apply(actor, history, goal)
         action = policy_action + action_noise
@@ -152,6 +172,14 @@ def make_control_body(env, gamma, max_episode_steps, act_clip, term_penalty, *, 
         if env.recovery is not None:
             outputs.update(env.recovery_outputs(state, stepped), clip_end=env.clip_ended(stepped),
                            limit=stepped['ep'] >= max_episode_steps)
+        if env.tracking_target_height_ratio is not None:
+            # The mixing target of the mixture-of-experts (MoE) actor for this control: the target weight of the
+            # recovery expert, which the mixing network (StableMimic's "gate") is trained towards (RECOVERY.md).
+            outputs['mixing_target'] = recovery.mixing_target(state['recovering'], state['blend_left'],
+                                                              state['keeps_tracking_target'],
+                                                              env.recovery.blend_controls)
+        if mixing_weight is not None:
+            outputs['mixing_weight_recovery_expert'] = mixing_weight.detach()
         return (next_state, torch.where(done, 0.0, next_acc),
                 torch.where(done, 1.0, next_discount), total, reset_age), outputs
     return body
@@ -269,6 +297,61 @@ def recovery_metrics(outs, max_reward, tracking_rows_before):
         recovery_tracking_reward_mean=float(reward.mean()/max_reward) if reward.numel() else None)
 
 
+def consistency_pairs(indices, regime, done, num_envs):
+    """For regression rows ``indices`` of a window flattened as control * num_envs + environment: the row of the next
+    control of the same environment (clamped inside the window) and whether the pair is a consistency pair: the next
+    control lies in the window, continues the episode (the row's control is not done) and starts in the same regime."""
+    rows = regime.shape[0]
+    following = indices + num_envs
+    nxt = torch.clamp_max(following, rows - 1)
+    return nxt, (following < rows) & ~done[indices] & (regime[nxt] == regime[indices])
+
+
+def moe_regression_loss(actor, history, goal, next_history, targets, weights, action_scale, mixing_target, pairs,
+                        blend):
+    """The MoE actor's regression objective: the recipe's weighted action MSE plus the mixing cross-entropy, the mixing
+    consistency and the expert alignment with their weights (torch_nets.mixing_losses). Returns the objective and the
+    stack (action MSE, mixing cross-entropy, mixing consistency, expert alignment) of the unweighted terms."""
+    tracking, recovering, logits = nets.moe_actor_parts(actor, history, goal)
+    action, _ = nets.mix_experts(tracking, recovering, logits)
+    mse = nets.weighted_action_mse(action, targets, weights, action_scale)
+    next_logits = nets.mixing_logits(actor['dec']['mixing'], next_history)
+    cross_entropy, consistency, alignment = nets.mixing_losses(tracking, recovering, logits, next_logits,
+                                                               mixing_target, pairs, blend)
+    total = (mse + nets.MOE_MIXING_CROSS_ENTROPY * cross_entropy + nets.MOE_MIXING_CONSISTENCY * consistency
+             + nets.MOE_EXPERT_ALIGNMENT * alignment)
+    return total, torch.stack((mse, cross_entropy, consistency, alignment)).detach()
+
+
+def moe_metrics(outs, terms):
+    """The MoE actor's log columns of one update (RECOVERY.md): the mean mixing weight of the recovery expert over the
+    window's rows by the regime each control started in, and over the recovery rows of episodes held on the tracking
+    target by the 0.8 rule (None without rows); the share of the window's rows so held; the means over the update's
+    regression minibatches of the action MSE, the mixing cross-entropy, the mixing consistency and the expert alignment
+    (unweighted) and of the regression objective; and, from ``terms``' columns 4 and 5, the means of the actor
+    gradient's global norm before the optimizer's clip at 1.0 and of the mixing network's part of it, and the share of
+    minibatches whose gradient the clip scaled down."""
+    regime, target = outs['regime'], outs['mixing_target']
+    mixing_weight = outs['mixing_weight_recovery_expert'].to(torch.float64)
+    held = (regime == recovery.RECOVERY) & (target == 0)
+
+    def mean(mask):
+        return float(mixing_weight[mask].mean()) if bool(mask.any()) else None
+    terms = terms.to(torch.float64).cpu()
+    total = (terms[:, 0] + nets.MOE_MIXING_CROSS_ENTROPY*terms[:, 1] + nets.MOE_MIXING_CONSISTENCY*terms[:, 2]
+             + nets.MOE_EXPERT_ALIGNMENT*terms[:, 3])
+    mse, cross_entropy, consistency, alignment, norm, mixing_norm = (float(value) for value in terms.mean(0))
+    return dict(mixing_weight_recovery_expert_tracking=mean(regime == recovery.TRACKING),
+                mixing_weight_recovery_expert_recovery=mean(regime == recovery.RECOVERY),
+                mixing_weight_recovery_expert_blend=mean(regime == recovery.BLEND),
+                mixing_weight_recovery_expert_held=mean(held),
+                moe_held_row_share=int(held.sum())/regime.numel(), moe_action_mse=mse,
+                mixing_cross_entropy=cross_entropy, mixing_consistency=consistency,
+                expert_alignment=alignment, moe_regression_objective=float(total.mean()),
+                moe_actor_grad_norm=norm, mixing_network_gradient_norm_before_clip=mixing_norm,
+                moe_clipped_minibatch_share=float((terms[:, 4] >= 1.0).to(torch.float64).mean()))
+
+
 class TorchTrainer:
     """Fixed current-paper workload; graph-owned storage is never replaced."""
     def __init__(self, env, actor, critic, args):
@@ -278,6 +361,9 @@ class TorchTrainer:
         self.n, self.nc, self.h = args.num_envs, args.collect_envs or args.num_envs, args.horizon
         self.m = self.n*self.h
         self.actor_params = nets.actor_trainable(actor)
+        self.moe = nets.is_moe(actor)
+        if self.moe != (env.tracking_target_height_ratio is not None):
+            raise ValueError('The MoE actor and the environment with the tracking-target height rule go together')
         self.actor_opt, self.critic_opt = nets.adam_init(self.actor_params), nets.adam_init(critic)
         self.ema, self.ema_count = nets.init_actor_ema(actor)
         self.cnorm = (torch.zeros(env.critic_dim, device=self.device), torch.ones(env.critic_dim, device=self.device))
@@ -355,6 +441,11 @@ class TorchTrainer:
         self.reg_weights = self.target_data['weights'].reshape(self.m)
         self.critic_inputs = self.training_data['cobs_pre'].reshape(self.m, env.critic_dim)
         self.critic_y = self.critic_targets.reshape(self.m)
+        if self.moe:
+            # Views of the window's outputs, which every window rewrites in place, as the regression rows above.
+            self.reg_regime = self.training_data['regime'].reshape(self.m)
+            self.reg_done = self.training_data['done'].reshape(self.m)
+            self.reg_mixing_target = self.training_data['mixing_target'].reshape(self.m)
         self._build_update_functions(compile_fullgraph)
         sample_indices = torch.randint(self.m, (args.regression_batch,), device=self.device)
         critic_indices = torch.randperm(self.m, device=self.device).reshape(args.critic_minibatches, -1)[0]
@@ -430,6 +521,24 @@ class TorchTrainer:
             params, optimizer, norm = nets.adam_step(self.actor_params, gradients, self.actor_opt, lr)
             nets.copy_tree_(self.actor_params, params); nets.copy_tree_(self.actor_opt, optimizer)
             return value, norm, lr
+        def moe_regression(indices):
+            h = self.reg_hist[indices].to(torch.float32)
+            g = self.reg_goal[indices].to(torch.float32)
+            y, w = self.reg_targets[indices], self.reg_weights[indices]
+            following, pairs = consistency_pairs(indices, self.reg_regime, self.reg_done, self.n)
+            h_next = self.reg_hist[following].to(torch.float32)
+            target, blend = self.reg_mixing_target[indices], self.reg_regime[indices] == recovery.BLEND
+            def loss(parameters):
+                actor = nets.with_actor_parameters(self.actor, parameters)
+                return moe_regression_loss(actor, h, g, h_next, y, w, env.action_scale, target, pairs, blend)
+            gradients, (value, terms) = torch.func.grad_and_value(loss, has_aux=True)(self.actor_params)
+            lr = nets.lr_schedule(self.actor_opt['count'], args.action_target_lr,
+                warmup_steps=args.lr_warmup_steps, decay_steps=args.lr_decay_steps,
+                decay_to=args.lr_decay_to, steps_per_update=int(args.action_target[0]))
+            params, optimizer, norm = nets.adam_step(self.actor_params, gradients, self.actor_opt, lr)
+            nets.copy_tree_(self.actor_params, params); nets.copy_tree_(self.actor_opt, optimizer)
+            mixing_norm = torch.sqrt(sum((g ** 2).sum() for g in nets.tree_leaves(gradients['dec']['mixing'])))
+            return value, norm, lr, torch.cat((terms, torch.stack((norm, mixing_norm)).detach()))
         def critic_update(indices):
             x = nets.normalize(self.cnorm, self.critic_inputs[indices])
             y = self.critic_y[indices]
@@ -482,8 +591,8 @@ class TorchTrainer:
                 self.outer_step.add_(1)
                 return self.ema_count.clone()
         self.collect = collect
-        for name, function in dict(regression=regression, critic_update=critic_update,
-                                   statistics=statistics).items():
+        for name, function in dict(regression=moe_regression if self.moe else regression,
+                                   critic_update=critic_update, statistics=statistics).items():
             setattr(self, name, compile_fullgraph(function) if args.execution != 'eager' else function)
 
     def update(self):
@@ -503,10 +612,15 @@ class TorchTrainer:
         nets.copy_tree_(self.target_data, target)
         targets = self.td(self.training_data['r'], self.training_data['term'], self.training_data['done'], self.training_data['v2'])
         self.critic_targets.copy_(targets)
-        actor_losses, critic_losses = [], []
+        actor_losses, critic_losses, mixing_terms = [], [], []
         for _ in range(int(self.args.action_target[0])):
             indices = torch.randint(self.m, (self.args.regression_batch,), device=self.device)
-            actor_losses.append(self.graphs.get('regression', self.regression)(indices)[0].clone())
+            regressed = self.graphs.get('regression', self.regression)(indices)
+            if self.moe:
+                # The regression_loss column stays the action MSE; the objective with the mixing losses is logged apart.
+                actor_losses.append(regressed[3][0].clone()); mixing_terms.append(regressed[3].clone())
+            else:
+                actor_losses.append(regressed[0].clone())
         # EMA depends only on actor updates, so its statistics-call placement after
         # critic fitting is numerically identical and never feeds training weights.
         for _ in range(self.args.critic_epochs):
@@ -536,6 +650,8 @@ class TorchTrainer:
         if self.env.recovery is not None:
             metrics.update(recovery_metrics(self.training_data, self.env.max_reward, self.tracking_window_rows))
             self.tracking_window_rows = metrics['recovery_tracking_window_rows_total']
+        if self.moe:
+            metrics.update(moe_metrics(self.training_data, torch.stack(mixing_terms)))
         expected_ema = self.completed_updates if self.args.actor_ema > 0 else 0
         if expected_ema != metrics['ema_updates'] or metrics['actor_optimizer_steps'] != self.completed_updates*int(self.args.action_target[0]) or metrics['critic_optimizer_steps'] != self.completed_updates*self.args.critic_epochs*self.args.critic_minibatches:
             raise RuntimeError('Training/EMA/optimizer counters disagree')
@@ -601,6 +717,15 @@ def build_parser():
     parser.add_argument('--recovery-controls', type=int, nargs=2, metavar=('STOP', 'BLEND'),
                         help='consecutive controls of target error that stop a recovery episode; controls of the '
                              'blend back to the command')
+    # StableMimic's mixture of experts (MoE) with a mixing network on the proprioception history and its mixing losses
+    # (RECOVERY.md "Mixture-of-experts (MoE) actor"); needs the recovery options.
+    parser.add_argument('--actor-moe', action='store_true',
+                        help='two half-width expert decoders blended by a mixing network on the proprioception '
+                             'history, trained with the mixing losses on the window rows\' regimes')
+    parser.add_argument('--actor-moe-expert-hidden', type=int, nargs='+', metavar='WIDTH',
+                        default=list(nets.MOE_EXPERT_HIDDEN),
+                        help='hidden widths of each expert of --actor-moe (default: the single decoder\'s halved, '
+                             '1024 512 256 128)')
     return parser
 
 
@@ -626,13 +751,22 @@ def validate_args(args):
     if recovery.settings_from_args(args) is not None and args.residual_action:
         raise ValueError('The recovery options are implemented on the absolute action base; --residual-action is '
                          'refused with them')
+    if args.actor_moe and recovery.settings_from_args(args) is None:
+        raise ValueError('--actor-moe needs the recovery options: the mixing target is the regime of each window row')
+    if args.actor_moe and args.initial_checkpoint:
+        raise ValueError('--actor-moe is refused with --initial-checkpoint, which imports the single-decoder actor')
+    widths = args.actor_moe_expert_hidden
+    if not widths or any(width < 1 for width in widths):
+        raise ValueError(f'--actor-moe-expert-hidden {widths}: positive widths required')
+    if not args.actor_moe and list(widths) != list(nets.MOE_EXPERT_HIDDEN):
+        raise ValueError('--actor-moe-expert-hidden sets the experts of --actor-moe and is refused without it')
 
 
-def build_environment(args, recovery_settings=None, step_fn=None, **conditions):
+def build_environment(args, recovery_settings=None, step_fn=None, tracking_target_height_ratio=None, **conditions):
     """The environment of a run with the parsed arguments ``args``: the motion library of ``--clips`` (the complete
     40-clip library for 'all'), the run's EnvConfig with the EnvConfig fields given as keyword arguments
-    (``conditions``) changed, the recovery setting and the engine step ``step_fn`` (NablaEngine's ``torch_ffi.step``
-    when None)."""
+    (``conditions``) changed, the recovery setting, the MoE actor's hold ratio (None without the MoE actor) and
+    the engine step ``step_fn`` (NablaEngine's ``torch_ffi.step`` when None)."""
     from .env import BM_BODIES, EnvConfig
     from .motion import all_clip_names, load_library
     names = all_clip_names() if args.clips == ['all'] else args.clips
@@ -641,7 +775,27 @@ def build_environment(args, recovery_settings=None, step_fn=None, **conditions):
     library = load_library(names, bodies=BM_BODIES)
     config = EnvConfig(solver_iterations=args.solver_iterations, residual_action=args.residual_action,
                        action_rate_space=args.action_rate_space, **conditions)
-    return TorchTrackingEnv(library, config, step_fn=step_fn, recovery=recovery_settings)
+    return TorchTrackingEnv(library, config, step_fn=step_fn, recovery=recovery_settings,
+                            tracking_target_height_ratio=tracking_target_height_ratio)
+
+
+def moe_actor_init(key, env, expert_hidden=nets.MOE_EXPERT_HIDDEN):
+    """The MoE actor's initial weights (JAX arrays) from the seed's actor key: the encoder and the anchor marker of
+    nets.actor_init (equal to the single-decoder actor's at the same key); the decoder key split in three for the
+    tracking expert, the recovery expert (hidden widths ``expert_hidden``) and the mixing network, each initialized as
+    the single decoder is (orthogonal, gain sqrt(2), zero biases, last layer scaled by 0.01), so the mixing weights
+    start near equal."""
+    import jax
+    from . import nets as jax_nets
+    actor = jax_nets.actor_init(key, env, anchor_to_decoder=6)
+    _, decoder_key = jax.random.split(key)
+    tracking_key, recovery_key, mixing_key = jax.random.split(decoder_key, 3)
+    width = jax_nets.ACTOR_LATENT + env.hist_dim + 6
+    actor['dec'] = dict(
+        tracking=jax_nets.mlp_init(tracking_key, [width, *expert_hidden, env.nu], out_scale=0.01),
+        recovery=jax_nets.mlp_init(recovery_key, [width, *expert_hidden, env.nu], out_scale=0.01),
+        mixing=jax_nets.mlp_init(mixing_key, [env.hist_dim, *nets.MOE_MIXING_HIDDEN, 2], out_scale=0.01))
+    return actor
 
 
 def main(argv=None):
@@ -669,7 +823,8 @@ def main(argv=None):
     config['declared_environment']=os.environ.get('NABLA_VERIFIED_IMAGE_REFERENCE')
     write_json(output/'config.json',config)
     recovery_settings=recovery.settings_from_args(args)
-    env=build_environment(args,recovery_settings)
+    env=build_environment(args,recovery_settings,
+        tracking_target_height_ratio=nets.MOE_HOLD_HEIGHT_RATIO if args.actor_moe else None)
     if recovery_settings is not None:
         write_json(output/'recovery.json',dict(settings=dataclasses.asdict(recovery_settings),
             rows=env.recovery_counts,
@@ -688,7 +843,8 @@ def main(argv=None):
         import jax
         from . import nets as jax_nets
         key,ka,kc=jax.random.split(jax.random.PRNGKey(args.seed),3)
-        actor=nets.tree_from_jax(jax_nets.actor_init(ka,env,anchor_to_decoder=6),env.device)
+        actor=nets.tree_from_jax(moe_actor_init(ka,env,tuple(args.actor_moe_expert_hidden)) if args.actor_moe else
+                                 jax_nets.actor_init(ka,env,anchor_to_decoder=6),env.device)
         critic=nets.tree_from_jax(jax_nets.mlp_init(kc,[env.critic_dim,*jax_nets.CRITIC_HIDDEN,1]),env.device)
     started=time.monotonic()
     try:
@@ -716,8 +872,9 @@ def main(argv=None):
             for _ in range(args.iters):
                 metrics=trainer.update();elapsed=time.monotonic()-training_started
                 metrics['wall_s']=elapsed
-                log.write(json.dumps(metrics,allow_nan=False)+'\n');log.flush()
-                if trainer.completed_updates%10==0 or trainer.completed_updates<=2:print(json.dumps(metrics),flush=True)
+                row=finite_or_null(metrics)
+                log.write(json.dumps(row,allow_nan=False)+'\n');log.flush()
+                if trainer.completed_updates%10==0 or trainer.completed_updates<=2:print(json.dumps(row),flush=True)
                 due=next_deadline<len(deadlines) and elapsed>=deadlines[next_deadline]
                 if trainer.completed_updates%args.ckpt_every==0 or due:
                     trainer.save(output,elapsed)
